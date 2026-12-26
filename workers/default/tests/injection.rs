@@ -2378,3 +2378,138 @@ async fn session_dedup_turns_still_expires_marks_and_budget_cuts_are_not_marked(
     let _ = serve_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn pre_tool_use_keeps_only_selected_user_level_memories_from_the_default_graph() {
+    let engine_router = Router::new()
+        .route("/v1/health", get(|| async { Json(json!({"ok": true})) }))
+        .route(
+            "/v1/graphs/{graph}/recalls",
+            post(
+                move |axum::extract::Path(graph): axum::extract::Path<String>,
+                      Json(_body): Json<Value>| async move {
+                    let (memories, selected) = if graph == "acme" {
+                        (
+                            json!([{
+                                "id": "mem-routed",
+                                "content": "Acme edits stay inside the workspace.",
+                                "category": "principle"
+                            }]),
+                            json!([{"id": "mem-routed", "score": 1.30}]),
+                        )
+                    } else {
+                        (
+                            json!([
+                                {
+                                    "id": "mem-selected",
+                                    "content": "User prefers short commit messages.",
+                                    "category": "preference"
+                                },
+                                {
+                                    "id": "mem-unselected",
+                                    "content": "Never push straight to main.",
+                                    "category": "principle"
+                                },
+                                {
+                                    "id": "mem-fact",
+                                    "content": "Some default fact.",
+                                    "category": "fact"
+                                }
+                            ]),
+                            json!([{"id": "mem-selected", "score": 1.10}]),
+                        )
+                    };
+                    Json(json!({
+                        "context": "",
+                        "truncated": false,
+                        "includedMemories": [],
+                        "omitted": [],
+                        "settings": {},
+                        "memories": memories,
+                        "trace": {
+                            "dropped": [],
+                            "selected": selected
+                        }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/v1/graphs/{graph}/events",
+            post(move |Json(body): Json<Value>| async move {
+                Json(json!({
+                    "event": {
+                        "id": 1,
+                        "at": "2026-12-20T00:00:00.000Z",
+                        "kind": body["kind"],
+                        "actor": "worker",
+                        "targets": [],
+                        "payload": {}
+                    },
+                    "updatedNodes": []
+                }))
+            }),
+        );
+
+    let eng_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind engine: {e}"));
+    let eng_addr = eng_listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    tokio::spawn(async move {
+        let _ = axum::serve(eng_listener, engine_router).await;
+    });
+
+    let dir = tmp_dir("pretool-user-level");
+    let mut cfg = worker_cfg(eng_addr, &dir);
+    cfg.default_graph = DEFAULT_GRAPH.to_owned();
+    cfg.workspace_graphs = BTreeMap::from([("/work/acme".to_owned(), "acme".to_owned())]);
+    cfg.inject_max_items = 8;
+    cfg.inject_max_tokens = 600;
+    cfg.session_dedup = true;
+
+    let aclp_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind aclp: {e}"));
+    let aclp_addr = aclp_listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(superaligned_worker::serve(cfg, aclp_listener, async {
+        let _ = stop_rx.await;
+    }));
+
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(superaligned_worker::tls_config())
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = http
+        .post(format!(
+            "http://{aclp_addr}/aclp/hooks/claude-code?event=PreToolUse"
+        ))
+        .json(&json!({
+            "session_id": "s-pretool-user",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "/work/acme/src/lib.rs"},
+            "cwd": "/work/acme"
+        }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("pre-tool hook: {e}"));
+    assert!(resp.status().is_success());
+    let body: Value = resp.json().await.unwrap_or_else(|e| panic!("{e}"));
+    let ctx = body["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        ctx.contains("Acme edits stay inside the workspace."),
+        "{ctx}"
+    );
+    assert!(ctx.contains("User prefers short commit messages."), "{ctx}");
+    assert!(
+        !ctx.contains("Never push straight to main."),
+        "unselected default-graph user-level memory must stay out of PreToolUse:\n{ctx}"
+    );
+    assert!(!ctx.contains("Some default fact."), "{ctx}");
+
+    let _ = stop_tx.send(());
+    let _ = serve_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

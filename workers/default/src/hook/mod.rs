@@ -2772,6 +2772,7 @@ pub fn pack_context_items(
 fn user_level_memories(
     res: superaligned::RecallResult,
     min_score: Option<f64>,
+    apply_selected_filter: bool,
 ) -> (Vec<superaligned::RecalledMemory>, Vec<String>) {
     let scores: Option<HashMap<String, f64>> = res.trace.map(|t| {
         let mut map = HashMap::with_capacity(t.selected.len());
@@ -2788,11 +2789,11 @@ fn user_level_memories(
         {
             continue;
         }
-        let ok = min_score.is_none_or(|bar| {
-            scores
-                .as_ref()
-                .is_none_or(|map| map.get(&m.id).is_some_and(|&score| score >= bar))
-        });
+        let ok = !apply_selected_filter
+            || scores.as_ref().is_none_or(|map| {
+                map.get(&m.id)
+                    .is_some_and(|&score| min_score.is_none_or(|bar| score >= bar))
+            });
         if ok {
             kept.push(m);
         } else {
@@ -3554,7 +3555,8 @@ impl Hooks {
                 merge_selected_scores(&mut scores, &trace.selected);
             }
             let seen: HashSet<String> = memories.iter().map(|m| m.id.clone()).collect();
-            let (extra, dropped_rel) = user_level_memories(user_res, min_score);
+            let (extra, dropped_rel) =
+                user_level_memories(user_res, min_score, apply_selected_filter);
             inj.drop_ids(
                 ItemKind::Memory,
                 DropReason::Relevance,
@@ -6157,5 +6159,49 @@ mod tests {
                 "{non_tool} must not drain on tool events"
             );
         }
+    }
+
+    fn user_level_recall() -> superaligned::RecallResult {
+        serde_json::from_value(json!({
+            "context": "",
+            "truncated": false,
+            "includedMemories": [],
+            "omitted": [],
+            "settings": {},
+            "memories": [
+                {"id": "mem-selected", "content": "Selected principle.", "category": "principle"},
+                {"id": "mem-unselected", "content": "Unselected principle.", "category": "principle"},
+                {"id": "mem-weak", "content": "Weak selected preference.", "category": "preference"},
+                {"id": "mem-fact", "content": "Default fact.", "category": "fact"}
+            ],
+            "trace": {
+                "selected": [
+                    {"id": "mem-selected", "score": 1.20},
+                    {"id": "mem-weak", "score": 0.40}
+                ]
+            }
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn user_level_memories_require_trace_selected_when_the_selected_filter_applies() {
+        let (kept, dropped) = user_level_memories(user_level_recall(), None, true);
+        let kept_ids: Vec<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["mem-selected", "mem-weak"]);
+        assert_eq!(dropped, vec!["mem-unselected".to_owned()]);
+
+        let (kept, dropped) = user_level_memories(user_level_recall(), Some(0.85), true);
+        let kept_ids: Vec<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["mem-selected"]);
+        assert_eq!(
+            dropped,
+            vec!["mem-unselected".to_owned(), "mem-weak".to_owned()]
+        );
+
+        let (kept, dropped) = user_level_memories(user_level_recall(), None, false);
+        let kept_ids: Vec<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["mem-selected", "mem-unselected", "mem-weak"]);
+        assert!(dropped.is_empty());
     }
 }
